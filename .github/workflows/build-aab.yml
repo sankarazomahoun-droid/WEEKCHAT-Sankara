@@ -105,3 +105,4 @@ jobs:
             weekchat.jks
             key_password.txt
           retention-days: 7
+          

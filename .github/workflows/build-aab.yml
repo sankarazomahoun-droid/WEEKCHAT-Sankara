@@ -22,8 +22,14 @@ jobs:
           java-version: '21'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3 with:
+        uses: android-actions/setup-android@v3
+        with:
           packages: platform-tools
+
+      - name: Install Android platform and build tools
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
       - name: Prepare the Capacitor project
         run: |
@@ -81,7 +87,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew bundleRelease
+          ./gradlew bundleRelease --no-daemon --stacktrace
 
       - name: Sign the bundle
         run: |
@@ -105,4 +111,4 @@ jobs:
             weekchat.jks
             key_password.txt
           retention-days: 7
-          
+

@@ -1,1 +1,0 @@
-# WEEKCHAT-Sankara

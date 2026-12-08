@@ -1,1 +1,149 @@
+name: Build AAB
 
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Nom de version affiche (ex : 1.0.0)"
+        required: false
+        default: "1.0.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extraire le zip du projet (si envoye en un seul fichier)
+        run: |
+          for z in weekchat-play*.zip; do
+            if [ -f "$z" ]; then unzip -o -q "$z" -x '.github/*' && echo "Zip extrait : $z"; fi
+          done
+
+      - name: Nettoyer les restes d'anciens essais
+        run: rm -rf android ios capacitor.config.ts capacitor.config.js package-lock.json node_modules
+
+      - name: Ranger les fichiers (accepte les fichiers a plat a la racine)
+        run: |
+          if [ -f safety.js ] && [ ! -f www/index.html ]; then
+            echo "Fichiers a plat detectes : rangement automatique"
+            mkdir -p www scripts assets
+            for f in index.html supabase-shim.js safety.js supabase-config.js manifest.json sw.js icon-192.png icon-512.png; do
+              [ -f "$f" ] && cp -f "$f" www/ || true
+            done
+            for f in patch-android.js fallback-icons.py make-icon.py; do
+              [ -f "$f" ] && cp -f "$f" scripts/ || true
+            done
+            [ -f icon-only.png ] && cp -f icon-only.png assets/ || true
+          else
+            echo "Structure en dossiers detectee"
+          fi
+          find www scripts assets -type f 2>/dev/null | sort
+
+      - name: Verifier les fichiers du projet
+        run: |
+          for f in package.json capacitor.config.json www/index.html www/supabase-shim.js www/safety.js www/supabase-config.js www/manifest.json scripts/patch-android.js scripts/fallback-icons.py scripts/make-icon.py; do
+            [ -f "$f" ] || { echo "::error::Fichier manquant dans le depot : $f"; exit 1; }
+          done
+          grep -q "supabase-shim.js" www/index.html || { echo "::error::www/index.html n'est pas la version Supabase (ancien index.html ?)"; exit 1; }
+          grep -q "@capacitor/android" package.json || { echo "::error::package.json n'est pas celui du projet"; exit 1; }
+          echo "Tous les fichiers du projet sont presents et corrects."
+
+      - name: Verifier les secrets de signature
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then echo "::error::Secret manquant : $v (Settings > Secrets and variables > Actions)"; exit 1; fi
+          done
+          echo "Les 4 secrets sont presents."
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Decoder et tester la cle de signature
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$RUNNER_TEMP/upload.jks" || { echo "::error::KEYSTORE_BASE64 n'est pas du base64 valide"; exit 1; }
+          keytool -list -keystore "$RUNNER_TEMP/upload.jks" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null 2>&1 \
+            || { echo "::error::Cle illisible : verifiez KEYSTORE_BASE64, KEYSTORE_PASSWORD et KEY_ALIAS"; exit 1; }
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
+          echo "Cle de signature OK."
+
+      - name: Installer les dependances
+        run: npm install --no-audit --no-fund
+
+      - name: Creer le projet Android
+        run: npx cap add android
+
+      - name: Icones de l'application
+        run: |
+          pip install --quiet pillow || python3 -m pip install --quiet --break-system-packages pillow
+          python3 scripts/make-icon.py
+          npx --yes @capacitor/assets generate --android --iconBackgroundColor '#000000' --iconBackgroundColorDark '#000000' || {
+            echo "::warning::@capacitor/assets a echoue : icones de secours"
+            python3 -m pip install --quiet --break-system-packages pillow
+            python3 scripts/fallback-icons.py
+          }
+
+      - name: Permissions, version et signature
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: ${{ inputs.version_name }}
+        run: node scripts/patch-android.js
+
+      - name: Synchroniser le site dans Android
+        run: npx cap sync android
+
+      - name: Verifier l'API cible (Google Play exige 36 ou plus)
+        run: |
+          grep -n -E "(compile|target)SdkVersion" android/variables.gradle
+          T=$(grep -E "^\s*targetSdkVersion" android/variables.gradle | grep -o -E "[0-9]+" | sed -n 1p)
+          C=$(grep -E "^\s*compileSdkVersion" android/variables.gradle | grep -o -E "[0-9]+" | sed -n 1p)
+          V=${T:-$C}
+          echo "API cible detectee : $V"
+          if [ -z "$V" ] || [ "$V" -lt 36 ]; then echo "::error::API cible $V < 36 : refuse par Google Play"; exit 1; fi
+
+      - name: Compiler l'AAB
+        working-directory: android
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew bundleRelease --no-daemon
+
+      - name: Controler l'AAB (signe, contient le site)
+        run: |
+          AAB=$(ls android/app/build/outputs/bundle/release/*.aab | sed -n 1p)
+          echo "Fichier : $AAB ($(du -h "$AAB" | cut -f1))"
+          jarsigner -verify "$AAB" > "$RUNNER_TEMP/jv.txt" 2>&1 || true
+          tail -n 2 "$RUNNER_TEMP/jv.txt"
+          grep -q "jar verified" "$RUNNER_TEMP/jv.txt" || { echo "::error::L'AAB n'est pas signe"; exit 1; }
+          keytool -printcert -jarfile "$AAB" > "$RUNNER_TEMP/cert.txt" 2>&1 || true
+          grep -E "Owner|SHA256" "$RUNNER_TEMP/cert.txt" || true
+          unzip -l "$AAB" > "$RUNNER_TEMP/list.txt"
+          grep -q "assets/public/index.html" "$RUNNER_TEMP/list.txt" || { echo "::error::index.html absent de l'AAB"; exit 1; }
+          grep -q "assets/public/supabase-shim.js" "$RUNNER_TEMP/list.txt" || { echo "::error::supabase-shim.js absent de l'AAB"; exit 1; }
+          echo "AAB signe et complet."
+
+      - name: Envoyer l'AAB
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekchat-aab
+          path: android/app/build/outputs/bundle/release/*.aab
+          if-no-files-found: error

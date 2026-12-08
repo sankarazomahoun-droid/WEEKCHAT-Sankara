@@ -1,6 +1,0 @@
-{
-  "appId": "com.sankarazomahoun.weekchat",
-  "appName": "WeekChat",
-  "webDir": "www",
-  "server": { "androidScheme": "https" }
-}

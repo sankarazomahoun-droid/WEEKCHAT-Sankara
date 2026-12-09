@@ -7,6 +7,10 @@ on:
         description: "Nom de version affiche (ex : 1.0.0)"
         required: false
         default: "1.0.0"
+      app_id:
+        description: "Identifiant de l'application (definitif une fois publie)"
+        required: false
+        default: "com.sankarazomahoun.weekchatapp"
 
 jobs:
   build:
@@ -49,6 +53,20 @@ jobs:
           grep -q "supabase-shim.js" www/index.html || { echo "::error::www/index.html n'est pas la version Supabase (ancien index.html ?)"; exit 1; }
           grep -q "@capacitor/android" package.json || { echo "::error::package.json n'est pas celui du projet"; exit 1; }
           echo "Tous les fichiers du projet sont presents et corrects."
+
+      - name: Definir l'identifiant de l'application
+        env:
+          APP_ID: ${{ inputs.app_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          app = os.environ.get("APP_ID") or "com.sankarazomahoun.weekchatapp"
+          assert re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", app), "identifiant invalide : " + app
+          c = json.load(open("capacitor.config.json"))
+          c["appId"] = app
+          json.dump(c, open("capacitor.config.json", "w"), indent=2)
+          print("appId =", app)
+          PY
 
       - name: Verifier les secrets de signature
         env:
@@ -155,3 +173,4 @@ jobs:
           name: weekchat-aab
           path: android/app/build/outputs/bundle/release/*.aab
           if-no-files-found: error
+ 
